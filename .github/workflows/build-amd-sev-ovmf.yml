@@ -1,0 +1,272 @@
+# build-amd-sev-ovmf.yml
+#
+# Builds AMD SEV OVMF firmware for IONOS Cloud confidential computing.
+#
+# On every push to master: build-only CI check.
+# On every version tag (v*): build + create a GitHub Release with:
+#   - AMDSEV-OVMF.fd        the firmware binary
+#   - sources.tar.gz        reproducible source archive (main repo + submodules)
+#   - SHA256SUMS            checksums for all release artifacts
+#   - BUILD_INFO.txt        exact build environment record
+#
+# Customers can verify:
+#   sha256sum -c SHA256SUMS
+#
+# Customers can reproduce the build by extracting sources.tar.gz and following
+# the documented build steps in BUILD_INFO.txt (same Ubuntu 22.04 + packages).
+#
+# Copyright (c) 2025 IONOS SE
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+name: Build AMD SEV OVMF
+
+on:
+  push:
+    tags:
+      - 'release-*'
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write      # needed for creating releases on tag push
+  id-token: write      # needed for OIDC token issued to Sigstore for SLSA attestation
+  attestations: write  # needed to persist the attestation record to the repo
+
+jobs:
+  build:
+    name: Build AMD SEV OVMF
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout source with submodules
+        uses: actions/checkout@v4
+        with:
+          # Submodules are required for CryptoPkg/openssl and others used
+          # by AmdSevX64.dsc.
+          submodules: recursive
+          # depth 1 is sufficient; we use git log -1 for SOURCE_DATE_EPOCH.
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            uuid-dev \
+            acpica-tools \
+            nasm \
+            python3 \
+            python3-distutils
+
+      - name: Record build environment
+        run: |
+          {
+            echo "=== IONOS Cloud AMD SEV OVMF Build ==="
+            echo ""
+            echo "Git repository : $GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            echo "Git commit     : $(git rev-parse HEAD)"
+            echo "Git ref        : $GITHUB_REF"
+            echo "Build date UTC : $(date -u --iso-8601=seconds)"
+            echo "Runner OS      : $(lsb_release -d -s)"
+            echo ""
+            echo "=== Submodule pinned commits ==="
+            git submodule status --recursive
+            echo ""
+            echo "=== Tool versions ==="
+            gcc --version | head -1
+            nasm --version
+            iasl --version 2>&1 | head -1
+            python3 --version
+            make --version | head -1
+            echo ""
+            echo "=== Exact package versions ==="
+            dpkg-query -W -f='${Package} ${Version}\n' \
+              gcc \
+              nasm \
+              acpica-tools \
+              uuid-dev \
+              2>/dev/null || true
+            echo ""
+            echo "=== Build command ==="
+            echo "build -p OvmfPkg/AmdSev/AmdSevX64.dsc -b RELEASE -a X64 -t GCC"
+          } | tee BUILD_INFO.txt
+
+      - name: Build BaseTools
+        run: make -C BaseTools
+
+      - name: Build AMD SEV OVMF
+        # edksetup.sh must be sourced in the same shell as build because it
+        # sets WORKSPACE, EDK_TOOLS_PATH and other variables that build needs.
+        run: |
+          touch OvmfPkg/AmdSev/Grub/grub.efi
+          source ./edksetup.sh
+          build -p OvmfPkg/AmdSev/AmdSevX64.dsc -b RELEASE -a X64 -t GCC
+
+      - name: Verify firmware output
+        run: |
+          if [ ! -f Build/AmdSev/RELEASE_GCC/FV/OVMF.fd ]; then
+            echo "ERROR: OVMF.fd not found after build"
+            exit 1
+          fi
+          echo "Firmware size: $(stat -c '%s' Build/AmdSev/RELEASE_GCC/FV/OVMF.fd) bytes"
+
+      - name: Create reproducible source archive
+        run: |
+          # Use the commit timestamp as the canonical mtime for all files so
+          # that two archives built from the same commit produce the same bytes
+          # (modulo gzip version, which is fixed on ubuntu-22.04 LTS).
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)
+
+          tar \
+            --sort=name \
+            --mtime="@${SOURCE_DATE_EPOCH}" \
+            --owner=0 --group=0 --numeric-owner \
+            --exclude='.git' \
+            --exclude='./.git' \
+            --exclude='./Build' \
+            --exclude='./Conf/BuildEnv.sh' \
+            -cf - . \
+            | gzip -9n \
+            > sources.tar.gz
+
+          echo "Source archive size: $(stat -c '%s' sources.tar.gz) bytes"
+
+      - name: Prepare release artifacts
+        run: |
+          cp Build/AmdSev/RELEASE_GCC/FV/OVMF.fd AMDSEV-OVMF.fd
+
+          sha256sum AMDSEV-OVMF.fd sources.tar.gz BUILD_INFO.txt > SHA256SUMS
+
+          echo ""
+          echo "=== Release artifacts ==="
+          cat SHA256SUMS
+
+      - name: Create release bundle
+        run: |
+          tar -czf ${{ github.ref_name }}-bundle.tar.gz \
+            AMDSEV-OVMF.fd \
+            sources.tar.gz \
+            SHA256SUMS \
+            BUILD_INFO.txt
+
+      - name: Attest all release artifacts (SLSA)
+        # Generates a signed SLSA provenance attestation for every release
+        # artifact.  Each attestation cryptographically binds the file's
+        # SHA-256 to this exact workflow run, repo, and git commit.
+        # The signature is rooted in GitHub's OIDC provider and recorded in
+        # Sigstore's public Rekor append-only transparency log (independent
+        # of IONOS).
+        #
+        # Attesting sources.tar.gz and SHA256SUMS alongside the firmware
+        # closes the verification loop in two steps:
+        #   1. gh attestation verify proves all four files came from the same
+        #      single workflow run at the same git commit (cryptographic).
+        #   2. The workflow file at that commit is public; a customer can read
+        #      it and confirm sources.tar.gz is created from the git checkout
+        #      used to build the firmware (human-readable, but verifiable).
+        # Tampering requires either breaking attestation (detectable) or
+        # modifying the public workflow file (permanently visible in git).
+        #
+        # Customers verify with:
+        #   gh attestation verify AMDSEV-OVMF.fd  --repo ionos-cloud/edk2
+        #   gh attestation verify sources.tar.gz  --repo ionos-cloud/edk2
+        #   gh attestation verify SHA256SUMS       --repo ionos-cloud/edk2
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            AMDSEV-OVMF.fd
+            sources.tar.gz
+            SHA256SUMS
+            BUILD_INFO.txt
+            ${{ github.ref_name }}-bundle.tar.gz
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: amd-sev-ovmf-${{ github.sha }}
+          retention-days: 90
+          path: |
+            AMDSEV-OVMF.fd
+            sources.tar.gz
+            SHA256SUMS
+            BUILD_INFO.txt
+            ${{ github.ref_name }}-bundle.tar.gz
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/release-')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "${{ github.ref_name }} - AMD SEV OVMF"
+          body: |
+            ## AMD SEV OVMF Firmware for IONOS Cloud Confidential Computing
+
+            | Artifact | Description |
+            |---|---|
+            | `*-bundle.tar.gz` | All artifacts in one archive (firmware, sources, checksums, build info) |
+            | `AMDSEV-OVMF.fd` | OVMF firmware binary with AMD SEV / SEV-SNP + SNP_KERNEL_HASHES support |
+            | `sources.tar.gz` | Complete source tree used for this build (main repo + all submodules) |
+            | `SHA256SUMS` | SHA-256 checksums for all artifacts |
+            | `BUILD_INFO.txt` | Exact build environment: OS, compiler versions, submodule commits |
+
+            **Git commit:** `${{ github.sha }}`
+
+            ### Verify the firmware
+
+            Check checksums:
+            ```bash
+            sha256sum -c SHA256SUMS
+            ```
+
+            Verify SLSA provenance attestation using the [GitHub CLI](https://cli.github.com/).
+            Every artifact has its own attestation record keyed by its SHA-256,
+            so you can verify any file you downloaded -- the bundle, a single
+            artifact, or all of them:
+            ```bash
+            # verify just what you downloaded -- any combination works
+            gh attestation verify ${{ github.ref_name }}-bundle.tar.gz --repo ionos-cloud/edk2
+            gh attestation verify AMDSEV-OVMF.fd                      --repo ionos-cloud/edk2
+            gh attestation verify sources.tar.gz                      --repo ionos-cloud/edk2
+            gh attestation verify SHA256SUMS                          --repo ionos-cloud/edk2
+            ```
+
+            All artifacts are covered by attestation records from the same CI
+            run at the same git commit. To complete verification, also read the
+            public workflow file at that commit and confirm it creates
+            sources.tar.gz from the git checkout used to build the firmware.
+            Tampering requires either breaking the attestation or making a
+            change visible in the public repository.
+
+            ### Reproduce the build
+
+            The build environment is recorded verbatim in `BUILD_INFO.txt`.
+            Using Ubuntu 22.04 with the package versions listed there:
+
+            ```bash
+            tar -xf sources.tar.gz
+            make -C BaseTools
+            touch OvmfPkg/AmdSev/Grub/grub.efi
+            source ./edksetup.sh
+            build -p OvmfPkg/AmdSev/AmdSevX64.dsc -b RELEASE -a X64 -t GCC
+            sha256sum Build/AmdSev/RELEASE_GCC/FV/OVMF.fd
+            ```
+
+            The resulting `OVMF.fd` should match the SHA-256 in `SHA256SUMS`
+            when built with identical tool versions on Ubuntu 22.04.
+
+            ### Use this firmware
+
+            This firmware is intended to be used as the QEMU OVMF binary for
+            AMD SEV / SEV-SNP confidential VMs on IONOS Cloud. Pass it to the
+            attestation / measurement tooling to generate a verifiable
+            firmware + kernel + initrd artifact bundle.
+          files: |
+            ${{ github.ref_name }}-bundle.tar.gz
+            AMDSEV-OVMF.fd
+            sources.tar.gz
+            SHA256SUMS
+            BUILD_INFO.txt
+          fail_on_unmatched_files: true
+          overwrite: true
